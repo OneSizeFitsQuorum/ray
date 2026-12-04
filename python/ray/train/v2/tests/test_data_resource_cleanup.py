@@ -42,6 +42,7 @@ def test_after_worker_group_shutdown():
         worker_group_context=_dummy_worker_group_context()
     )
     shard_provider.shutdown_data_executors.assert_called_once()
+    assert callback._dataset_shard_provider is None
 
 
 def test_after_worker_group_abort():
@@ -56,6 +57,7 @@ def test_after_worker_group_abort():
         worker_group_context=_dummy_worker_group_context()
     )
     shard_provider.shutdown_data_executors.assert_called_once()
+    assert callback._dataset_shard_provider is None
 
 
 def test_split_coordinator_shutdown_executor(ray_start_4_cpus):
