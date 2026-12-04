@@ -1,5 +1,5 @@
 import copy
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Union
 
 from ray.actor import ActorHandle
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -17,6 +17,8 @@ class DataConfig:
     overridden for custom data preprocessing.
     """
 
+    _tensor_parallel_size = 1
+
     def __init__(
         self,
         datasets_to_split: Union[Literal["all"], List[str]] = "all",
@@ -27,6 +29,8 @@ class DataConfig:
         dataset_checkpoint_configs: Optional[
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
+        *,
+        tensor_parallel_size: int = 1,
     ):
         """Construct a DataConfig.
 
@@ -54,6 +58,12 @@ class DataConfig:
                 enables checkpointing the data iterator state and mid-epoch
                 resumption for the specified datasets. Only supported with
                 Ray Train V2.
+            tensor_parallel_size: Number of consecutive workers in each fixed
+                tensor-parallel group. Must divide the number of workers. For
+                a split dataset, only the first rank in each group receives a
+                shard. Broadcast its batches with the model's process group.
+                Defaults to one shard per worker. Dataset iterator checkpointing
+                requires a group size of one.
         """
         if isinstance(datasets_to_split, list) or datasets_to_split == "all":
             self._datasets_to_split = datasets_to_split
@@ -64,6 +74,13 @@ class DataConfig:
                 f"{type(datasets_to_split).__name__} with value {datasets_to_split}."
             )
 
+        if type(tensor_parallel_size) is not int or tensor_parallel_size < 1:
+            raise ValueError("tensor_parallel_size must be a positive integer")
+        if tensor_parallel_size > 1 and dataset_checkpoint_configs:
+            raise ValueError(
+                "Dataset iterator checkpointing requires tensor_parallel_size=1"
+            )
+        self._tensor_parallel_size = tensor_parallel_size
         self._user_execution_options = execution_options
         self._enable_shard_locality = enable_shard_locality
         self.dataset_checkpoint_configs: Dict[str, "DatasetCheckpointConfig"] = (
@@ -130,8 +147,12 @@ class DataConfig:
         Returns:
             A list of dataset splits for each worker. The size of the list must be
             equal to `world_size`. Each element of the list contains the assigned
-            `DataIterator` instances by name for the worker.
+            `DataIterator` instances by name for the worker. Split datasets
+            appear only on the first rank of each tensor-parallel group.
         """
+        k = self._tensor_parallel_size
+        if world_size % k:
+            raise ValueError("tensor_parallel_size must divide the number of workers")
         output = [{} for _ in range(world_size)]
 
         for dataset_name, dataset in datasets.items():
@@ -143,23 +164,35 @@ class DataConfig:
         else:
             datasets_to_split = set(self._datasets_to_split)
 
-        locality_hints = worker_node_ids if self._enable_shard_locality else None
+        locality_hints = (
+            worker_node_ids[::k]
+            if self._enable_shard_locality and worker_node_ids is not None
+            else None
+        )
         for name, ds in datasets.items():
             ds = ds.copy(ds)
             ds.context.execution_options = self._resolve_execution_options(name)
 
             if name in datasets_to_split:
                 for i, split in enumerate(
-                    ds.streaming_split(
-                        world_size, equal=True, locality_hints=locality_hints
-                    )
+                    self._streaming_split(ds, world_size // k, locality_hints)
                 ):
-                    output[i][name] = split
+                    if k > 1:
+                        split._tensor_parallel_leader = True
+                    output[i * k][name] = split
             else:
                 for i in range(world_size):
                     output[i][name] = ds.iterator()
 
         return output
+
+    def _streaming_split(
+        self,
+        ds: "Dataset",
+        num_splits: int,
+        locality_hints: Optional[List["NodeIdStr"]],
+    ) -> Sequence["DataIterator"]:
+        return ds.streaming_split(num_splits, equal=True, locality_hints=locality_hints)
 
     @staticmethod
     def default_ingest_options() -> "ExecutionOptions":

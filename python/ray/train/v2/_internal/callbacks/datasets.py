@@ -172,6 +172,7 @@ class DatasetsCallback(WorkerGroupCallback):
         shard_provider = self._dataset_shard_provider
         if shard_provider:
             shard_provider.shutdown_data_executors()
+            self._dataset_shard_provider = None
 
     def after_worker_group_abort(
         self, worker_group_context: WorkerGroupContext
@@ -179,3 +180,4 @@ class DatasetsCallback(WorkerGroupCallback):
         shard_provider = self._dataset_shard_provider
         if shard_provider:
             shard_provider.shutdown_data_executors()
+            self._dataset_shard_provider = None

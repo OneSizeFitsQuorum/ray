@@ -353,6 +353,10 @@ def get_dataset_shard(
     Returns:
         The ``DataIterator`` shard to use for this worker.
         If no dataset is passed into Trainer, then return None.
+
+    Raises:
+        KeyError: If this rank has no shard for the requested split dataset
+            because another rank leads its tensor-parallel group.
     """
     train_fn_utils = get_train_fn_utils()
     return train_fn_utils.get_dataset_shard(
