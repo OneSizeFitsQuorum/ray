@@ -85,6 +85,84 @@ def test_multiple_datasets(ray_start_4_cpus, datasets_to_split):
     trainer.fit()
 
 
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.usefixtures("restore_data_context")
+def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
+    import torch
+    import torch.distributed as dist
+
+    from ray.train._internal.push_based_data_config import PushBasedDataConfig
+    from ray.train.torch import TorchConfig, TorchTrainer
+    from ray.train.v2.examples.pytorch.tensor_parallel_ingest import group_batches
+
+    @ray.remote(num_cpus=0)
+    class SourceRows:
+        def __init__(self):
+            self.ids = []
+
+        def add(self, ids):
+            self.ids.extend(ids)
+
+        def take(self):
+            ids, self.ids = self.ids, []
+            return ids
+
+    source = SourceRows.remote()
+    num_rows = 4098
+
+    def preprocess(batch):
+        ray.get(source.add.remote(batch["id"].tolist()))
+        return batch
+
+    def train_loop():
+        from torch.distributed.device_mesh import init_device_mesh
+
+        mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
+        group = mesh.get_group("tp")
+        rank = dist.get_rank()
+        for _ in range(2):
+            seen = []
+            sizes = []
+            gradient_sum = 0
+            for x in group_batches(group, 128, prefetch_batches=0 if rank < 2 else 8):
+                partial = 2 * x if rank % 2 == 0 else 3 * (x + 1)
+                dist.all_reduce(partial, group=group)
+                torch.testing.assert_close(partial, 5 * x + 3)
+                # For loss=sum(output), each weight's gradient is its input column.
+                grad = (x + rank % 2).sum()
+                dist.all_reduce(grad, group=mesh.get_group("dp"))
+                gradient_sum += grad.item()
+                seen.extend(x.tolist())
+                sizes.append(len(x))
+            assert sizes == [128] * 16 + [1]
+            assert gradient_sum == sum(range(num_rows)) + (rank % 2) * num_rows
+            gathered = [None] * 4
+            dist.all_gather_object(gathered, seen)
+            assert gathered[0] == gathered[1] and gathered[2] == gathered[3]
+            assert sorted(gathered[0] + gathered[2]) == list(range(num_rows))
+            if rank == 0:
+                assert sorted(ray.get(source.take.remote())) == list(range(num_rows))
+            dist.barrier()
+
+    dataset = ray.data.range(num_rows, override_num_blocks=32).map_batches(
+        preprocess, batch_size=None
+    )
+    dataset.context.target_max_block_size = 1024
+    options = ray.train.DataConfig.default_ingest_options()
+    options.resource_limits = options.resource_limits.copy(object_store_memory=4096)
+    config = PushBasedDataConfig if push else ray.train.DataConfig
+    TorchTrainer(
+        train_loop,
+        datasets={"train": dataset},
+        dataset_config=config(tensor_parallel_size=2, execution_options=options),
+        scaling_config=ray.train.ScalingConfig(
+            num_workers=4, resources_per_worker={"CPU": 0.5}
+        ),
+        run_config=ray.train.RunConfig(storage_path=str(tmp_path)),
+        torch_config=TorchConfig(backend="gloo", timeout_s=90),
+    ).fit()
+
+
 def test_data_config_validation():
     with pytest.raises(TypeError, match="`datasets_to_split` should be.*"):
         ray.train.DataConfig(datasets_to_split="hello")
@@ -185,13 +263,16 @@ def test_default_ingest_options_inherited_from_context():
 
 
 @pytest.mark.parametrize("enable_shard_locality", [True, False])
-def test_configure_locality(enable_shard_locality):
-    data_config = ray.train.DataConfig(enable_shard_locality=enable_shard_locality)
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_configure_locality(enable_shard_locality, tp_size):
+    data_config = ray.train.DataConfig(
+        enable_shard_locality=enable_shard_locality, tensor_parallel_size=tp_size
+    )
 
     mock_ds = MagicMock()
     mock_ds.streaming_split = MagicMock()
     mock_ds.copy = MagicMock(return_value=mock_ds)
-    world_size = 2
+    world_size = 4
     worker_handles = [MagicMock() for _ in range(world_size)]
     worker_node_ids = ["node" + str(i) for i in range(world_size)]
     data_config.configure(
@@ -202,9 +283,9 @@ def test_configure_locality(enable_shard_locality):
     )
     mock_ds.streaming_split.assert_called_once()
     mock_ds.streaming_split.assert_called_with(
-        world_size,
+        world_size // tp_size,
         equal=True,
-        locality_hints=worker_node_ids if enable_shard_locality else None,
+        locality_hints=worker_node_ids[::tp_size] if enable_shard_locality else None,
     )
 
 

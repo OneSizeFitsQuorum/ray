@@ -1196,6 +1196,8 @@ def get_dataset_shard(
     Returns:
         The ``DataIterator`` shard to use for this worker.
         If no dataset is passed into Trainer, then return None.
+        For a split dataset, only the tensor-parallel group leader receives a
+        shard. Other ranks return None.
     """
     session = get_session()
     if not hasattr(session, "get_dataset_shard"):

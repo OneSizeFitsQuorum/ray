@@ -388,6 +388,33 @@ my_trainer.fit()
 ```
 
 
+### Feed fixed tensor-parallel groups
+
+Set `DataConfig(tensor_parallel_size=k)` when each group of `k` consecutive
+ranks processes the same input. With four workers and `k=2`, ranks 0 and 2
+each read one disjoint shard. Each leader calls `get_dataset_shard`, batches
+the data, and broadcasts the tensors on the same process group the model uses.
+All four ranks participate in their group's collectives in the same order.
+Only the leaders prefetch Ray Data batches. On the pull path, a leader can
+consume the first formatted batch while Ray Data prepares more in the background.
+Budget for serialized Arrow blocks, including schema metadata, plus
+formatted batches on the leaders and one broadcast tensor per participating rank.
+A Ray Data object-store budget doesn't cap PyTorch memory.
+
+Train requests one equal split per group. If the row count isn't divisible by
+the number of groups, Ray Data drops the remainder. A shard can still end in a
+short batch. The example broadcasts the row count before each tensor and sends
+zero at the end of each epoch. Keep the groups fixed for the training attempt.
+If a rank fails, Train's failure policy applies to the whole worker group.
+
+Run this CPU/Gloo example from the repository root with
+`python python/ray/train/v2/examples/pytorch/tensor_parallel_ingest.py`.
+
+```{literalinclude} ../../../../python/ray/train/v2/examples/pytorch/tensor_parallel_ingest.py
+:language: python
+:start-at: import torch
+```
+
 (full-customization-advanced)=
 
 ### Advanced: Full customization
