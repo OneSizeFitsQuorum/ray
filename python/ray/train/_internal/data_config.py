@@ -17,7 +17,7 @@ class DataConfig:
     overridden for custom data preprocessing.
     """
 
-    _tensor_parallel_size = 1
+    _consumers_per_split = 1
 
     def __init__(
         self,
@@ -30,7 +30,7 @@ class DataConfig:
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
         *,
-        tensor_parallel_size: int = 1,
+        consumers_per_split: int = 1,
     ):
         """Construct a DataConfig.
 
@@ -58,10 +58,10 @@ class DataConfig:
                 enables checkpointing the data iterator state and mid-epoch
                 resumption for the specified datasets. Only supported with
                 Ray Train V2.
-            tensor_parallel_size: Number of consecutive workers in each fixed
+            consumers_per_split: Number of consecutive workers in each fixed
                 tensor-parallel group. Must divide the number of workers. For
-                a split dataset, only the first rank in each group receives a
-                shard. Broadcast its batches with the model's process group.
+                a split dataset, all ranks call ``iter_torch_batches`` in lockstep.
+                Train reads on the first rank and broadcasts dense tensor dictionaries.
                 Defaults to one shard per worker. Dataset iterator checkpointing
                 requires a group size of one.
         """
@@ -74,13 +74,13 @@ class DataConfig:
                 f"{type(datasets_to_split).__name__} with value {datasets_to_split}."
             )
 
-        if type(tensor_parallel_size) is not int or tensor_parallel_size < 1:
-            raise ValueError("tensor_parallel_size must be a positive integer")
-        if tensor_parallel_size > 1 and dataset_checkpoint_configs:
+        if type(consumers_per_split) is not int or consumers_per_split < 1:
+            raise ValueError("consumers_per_split must be a positive integer")
+        if consumers_per_split > 1 and dataset_checkpoint_configs:
             raise ValueError(
-                "Dataset iterator checkpointing requires tensor_parallel_size=1"
+                "Dataset iterator checkpointing requires consumers_per_split=1"
             )
-        self._tensor_parallel_size = tensor_parallel_size
+        self._consumers_per_split = consumers_per_split
         self._user_execution_options = execution_options
         self._enable_shard_locality = enable_shard_locality
         self.dataset_checkpoint_configs: Dict[str, "DatasetCheckpointConfig"] = (
@@ -147,12 +147,12 @@ class DataConfig:
         Returns:
             A list of dataset splits for each worker. The size of the list must be
             equal to `world_size`. Each element of the list contains the assigned
-            `DataIterator` instances by name for the worker. Split datasets
-            appear only on the first rank of each tensor-parallel group.
+            `DataIterator` instances by name for the worker. Each tensor-parallel group
+            shares one reader for split datasets.
         """
-        k = self._tensor_parallel_size
+        k = self._consumers_per_split
         if world_size % k:
-            raise ValueError("tensor_parallel_size must divide the number of workers")
+            raise ValueError("consumers_per_split must divide the number of workers")
         output = [{} for _ in range(world_size)]
 
         for dataset_name, dataset in datasets.items():
@@ -178,8 +178,14 @@ class DataConfig:
                     self._streaming_split(ds, world_size // k, locality_hints)
                 ):
                     if k > 1:
+                        from ray.train._internal.tensor_parallel_shard import (
+                            _TensorParallelShard,
+                        )
+
                         split._tensor_parallel_leader = True
-                    output[i * k][name] = split
+                        split = _TensorParallelShard(split, k)
+                    for rank in range(i * k, (i + 1) * k):
+                        output[rank][name] = split
             else:
                 for i in range(world_size):
                     output[i][name] = ds.iterator()

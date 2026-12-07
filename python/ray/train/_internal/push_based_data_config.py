@@ -39,7 +39,7 @@ class PushBasedDataConfig(DataConfig):
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
         *,
-        tensor_parallel_size: int = 1,
+        consumers_per_split: int = 1,
     ):
         """Construct a PushBasedDataConfig.
 
@@ -48,14 +48,14 @@ class PushBasedDataConfig(DataConfig):
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
             dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
-            tensor_parallel_size: Same as :class:`~ray.train.DataConfig`.
+            consumers_per_split: Same as :class:`~ray.train.DataConfig`.
         """
         super().__init__(
             datasets_to_split=datasets_to_split,
             execution_options=execution_options,
             enable_shard_locality=enable_shard_locality,
             dataset_checkpoint_configs=dataset_checkpoint_configs,
-            tensor_parallel_size=tensor_parallel_size,
+            consumers_per_split=consumers_per_split,
         )
 
     def _streaming_split(

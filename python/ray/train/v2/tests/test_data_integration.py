@@ -93,7 +93,6 @@ def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
 
     from ray.train._internal.push_based_data_config import PushBasedDataConfig
     from ray.train.torch import TorchConfig, TorchTrainer
-    from ray.train.v2.examples.pytorch.tensor_parallel_ingest import group_batches
 
     @ray.remote(num_cpus=0)
     class SourceRows:
@@ -112,7 +111,7 @@ def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
 
     def preprocess(batch):
         ray.get(source.add.remote(batch["id"].tolist()))
-        return batch
+        return {"id": batch["id"], "pair": batch["id"][:, None].astype("float32")}
 
     def train_loop():
         from torch.distributed.device_mesh import init_device_mesh
@@ -120,11 +119,17 @@ def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
         mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
         group = mesh.get_group("tp")
         rank = dist.get_rank()
+        shard = ray.train.get_dataset_shard("train")
+        batches = shard.iter_torch_batches(
+            batch_size=128, prefetch_batches=0 if rank == 0 else 8
+        )
         for _ in range(2):
             seen = []
             sizes = []
             gradient_sum = 0
-            for x in group_batches(group, 128, prefetch_batches=0 if rank < 2 else 8):
+            for batch in batches:
+                x = batch["id"]
+                torch.testing.assert_close(batch["pair"], x[:, None].float())
                 partial = 2 * x if rank % 2 == 0 else 3 * (x + 1)
                 dist.all_reduce(partial, group=group)
                 torch.testing.assert_close(partial, 5 * x + 3)
@@ -154,7 +159,7 @@ def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
     TorchTrainer(
         train_loop,
         datasets={"train": dataset},
-        dataset_config=config(tensor_parallel_size=2, execution_options=options),
+        dataset_config=config(consumers_per_split=2, execution_options=options),
         scaling_config=ray.train.ScalingConfig(
             num_workers=4, resources_per_worker={"CPU": 0.5}
         ),
@@ -266,7 +271,7 @@ def test_default_ingest_options_inherited_from_context():
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_configure_locality(enable_shard_locality, tp_size):
     data_config = ray.train.DataConfig(
-        enable_shard_locality=enable_shard_locality, tensor_parallel_size=tp_size
+        enable_shard_locality=enable_shard_locality, consumers_per_split=tp_size
     )
 
     mock_ds = MagicMock()

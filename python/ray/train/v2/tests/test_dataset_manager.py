@@ -265,15 +265,15 @@ async def test_push_based_split_coordinators_are_cleaned_up(ray_start_4_cpus):
 
 
 @pytest.mark.parametrize("size", [0, -1, 2.5, True])
-def test_invalid_tensor_parallel_size(size):
+def test_invalid_consumers_per_split(size):
     with pytest.raises(ValueError, match="positive integer"):
-        ray.train.DataConfig(tensor_parallel_size=size)
+        ray.train.DataConfig(consumers_per_split=size)
 
 
 def test_tensor_parallel_dataset_checkpointing():
     with pytest.raises(ValueError, match="checkpointing requires"):
         ray.train.DataConfig(
-            tensor_parallel_size=2,
+            consumers_per_split=2,
             dataset_checkpoint_configs={
                 "train": ray.train.DatasetCheckpointConfig(id_column="id")
             },
@@ -281,7 +281,7 @@ def test_tensor_parallel_dataset_checkpointing():
 
 
 def test_incomplete_tensor_parallel_group():
-    config = ray.train.DataConfig(tensor_parallel_size=2)
+    config = ray.train.DataConfig(consumers_per_split=2)
     with pytest.raises(ValueError, match="divide"):
         config.configure({}, world_size=3, worker_handles=None, worker_node_ids=None)
 
@@ -294,24 +294,18 @@ async def test_tensor_parallel_leader_shards(ray_start_4_cpus, push):
     config = PushBasedDataConfig if push else ray.train.DataConfig
     manager = DatasetManager(
         {"train": ray.data.range(34), "val": ray.data.range(1)},
-        config(tensor_parallel_size=2, datasets_to_split=["train"]),
+        config(consumers_per_split=2, datasets_to_split=["train"]),
         DataContext.get_current(),
         world_size=4,
         worker_node_ids=None,
     )
     val = await get_dataset_shard_for_worker(manager, "val", 3)
     assert list(val.iter_rows()) == [{"id": 0}]
-    # A follower can fail promptly even before rank zero creates the shards.
-    with pytest.raises(KeyError, match="first rank"):
-        await asyncio.wait_for(get_dataset_shard_for_worker(manager, "train", 1), 2)
-    left, right = await asyncio.gather(
-        *(get_dataset_shard_for_worker(manager, "train", rank) for rank in [0, 2])
-    )
-    assert manager._coordinator_actors == [left._coord_actor]
-    assert left._coord_actor == right._coord_actor
-    for rank in [1, 3]:
-        with pytest.raises(KeyError):
-            await get_dataset_shard_for_worker(manager, "train", rank)
+    shards = await get_dataset_shard_for_all_workers(manager, "train", 4)
+    assert shards[0].reader is shards[1].reader
+    assert shards[2].reader is shards[3].reader
+    assert shards[0].reader is not shards[2].reader
+    assert manager._coordinator_actors == [shards[0].reader._coord_actor]
     manager.shutdown_data_executors()
 
 

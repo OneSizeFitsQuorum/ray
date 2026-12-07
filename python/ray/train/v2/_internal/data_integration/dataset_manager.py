@@ -45,7 +45,7 @@ class DatasetManager:
         self._coordinator_actors: List[ray.actor.ActorHandle] = []
 
         # Maps dataset name to a list of cached `DataIterator`s corresponding to
-        # Train worker ranks (group leaders for tensor-parallel splits).
+        # Train worker ranks.
         self._dataset_iterators: Dict[str, List["DataIterator"]] = {}
 
         # A condition variable to synchronize the calls to the async `get_dataset_shard` method.
@@ -203,12 +203,7 @@ class DatasetManager:
         assert len(iterators_per_rank) == self._world_size
         # Convert the List[Dict[str, DataIterator]] to a List[DataIterator],
         # since we only configured one dataset.
-        stride = (
-            self._data_config._tensor_parallel_size
-            if dataset_name in self._datasets_to_split
-            else 1
-        )
-        return [shards[dataset_name] for shards in iterators_per_rank[::stride]]
+        return [iterators_per_rank[i][dataset_name] for i in range(self._world_size)]
 
     def _get_unsharded_dataset_iterator(
         self, dataset_info: DatasetShardMetadata
@@ -233,24 +228,18 @@ class DatasetManager:
     ) -> "DataIterator":
         """Returns the dataset iterator for a dataset that is included
         in `DataConfig.datasets_to_split`.
-        Requests from shard readers wait for rank zero to configure the dataset.
+        Note that this method is a barrier across workers,
+        and all workers must call this method before training.
         """
         dataset_name = dataset_info.dataset_name
-        shard_index, tp_rank = divmod(
-            dataset_info.world_rank, self._data_config._tensor_parallel_size
-        )
-        if tp_rank:
-            raise KeyError(
-                f"Rank {dataset_info.world_rank} has no shard for {dataset_name!r}. "
-                "Read the dataset on the first rank of each tensor-parallel group."
-            )
+        world_rank = dataset_info.world_rank
 
         async with self._condition:
             if dataset_name in self._dataset_iterators:
                 # If the dataset iterators have already been created, return the
                 # existing one.
-                iterator = self._dataset_iterators[dataset_name][shard_index]
-            elif shard_index == 0:
+                iterator = self._dataset_iterators[dataset_name][world_rank]
+            elif world_rank == 0:
                 # In this case, the dataset iterators have not been created yet.
                 # The dataset only needs to be configured once globally for all workers.
                 # Do it only when the rank 0 worker calls this method.
@@ -260,7 +249,7 @@ class DatasetManager:
                 )
                 iterators = self._create_dataset_iterators(dataset_info, base_dataset)
                 self._configure_checkpoint_save_on_iterators(dataset_info, iterators)
-                iterator = iterators[shard_index]
+                iterator = iterators[world_rank]
 
                 # Cache the split coordinators for resource cleanup.
                 from ray.data._internal.iterator.push_split_iterator import (
@@ -269,11 +258,17 @@ class DatasetManager:
                 from ray.data._internal.iterator.stream_split_iterator import (
                     StreamSplitDataIterator,
                 )
+                from ray.train._internal.tensor_parallel_shard import (
+                    _TensorParallelShard,
+                )
 
-                if isinstance(
-                    iterator, (StreamSplitDataIterator, PushBasedDataIterator)
-                ):
-                    self._coordinator_actors.append(iterator._coord_actor)
+                reader = (
+                    iterator.reader
+                    if isinstance(iterator, _TensorParallelShard)
+                    else iterator
+                )
+                if isinstance(reader, (StreamSplitDataIterator, PushBasedDataIterator)):
+                    self._coordinator_actors.append(reader._coord_actor)
 
                 # Cache the dataset iterators for future use.
                 self._dataset_iterators[dataset_name] = iterators
@@ -283,7 +278,7 @@ class DatasetManager:
                 await self._condition.wait_for(
                     lambda: dataset_name in self._dataset_iterators
                 )
-                iterator = self._dataset_iterators[dataset_name][shard_index]
+                iterator = self._dataset_iterators[dataset_name][world_rank]
         return iterator
 
     async def get_dataset_shard(
@@ -293,7 +288,7 @@ class DatasetManager:
         """Create and return the dataset shard iterator for a Ray Train worker's
         call to `ray.train.get_dataset_shard`.
 
-        For split datasets, the first rank of each tensor-parallel group reads a shard.
+        This method is a barrier that should be called by all Ray Train workers at once.
         If the dataset iterators have already been created, return the existing ones.
 
         Otherwise, create the dataset iterators and cache them.
