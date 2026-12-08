@@ -230,6 +230,7 @@ class BatchIterator:
             collate_fn=self._collate_fn,
             buffer_size=self._format_buffer_size,
             ensure_copy=self._ensure_copy,
+            preserve_order=self._preserve_order,
         )
 
     def _finalize_batches(
@@ -239,11 +240,6 @@ class BatchIterator:
         return finalize_batches(
             batch_iter, finalize_fn=self._finalize_fn, stats=self._stats
         )
-
-    def _restore_original_batch_order(
-        self, batches: Iterator[Batch]
-    ) -> Iterator[Batch]:
-        return restore_original_order(batches)
 
     def _pipeline(self, ref_bundles: Iterator[RefBundle]) -> Iterator[FinalizedBatch]:
         # Step 1: Prefetch logical batches locally.
@@ -255,16 +251,8 @@ class BatchIterator:
         # Step 3: Batch and shuffle the resolved blocks.
         batch_iter = self._blocks_to_batches(block_iter)
 
-        # Step 4: Format and collate the batches in a threadpool.
+        # Steps 4 and 5: Format, collate, and optionally reorder CPU batches.
         batch_iter = self._format_batches(batch_iter)
-
-        # Step 5 (optional): Restore the original order of the batches
-        # if preserve_order is True, in the case that the format/collate threadpool
-        # shuffles around the batches non-deterministically.
-        # NOTE: This should happen before finalize_fn so the reorder buffer
-        # holds CPU batches rather than finalize_fn outputs (e.g., GPU tensors).
-        if self._preserve_order:
-            batch_iter = self._restore_original_batch_order(batch_iter)
 
         # Step 6: Finalize the batches (e.g., move to GPU).
         batch_iter = self._finalize_batches(batch_iter)
@@ -418,6 +406,7 @@ def _format_in_threadpool(
     collate_fn: Optional[Callable[[DataBatch], Any]],
     buffer_size: int,
     ensure_copy: bool = False,
+    preserve_order: bool = False,
 ) -> Iterator[Batch]:
     """Executes the batching, formatting, and collation logic in a threadpool.
 
@@ -431,9 +420,10 @@ def _format_in_threadpool(
             ``pyarrow.Table``, or None to use entire blocks
             as batches.
         collate_fn: A function to apply to each data batch before returning it.
-        buffer_size: Maximum number of batches in flight in the formatting pool.
+        buffer_size: Maximum number of batches in flight, including reordering.
         ensure_copy: Whether batches are always copied from the underlying base
             blocks (not zero-copy views).
+        preserve_order: Whether to yield batches in their original order.
 
     Returns:
         An iterator over batches with formatting and collation applied.
@@ -457,13 +447,12 @@ def _format_in_threadpool(
 
     num_workers = min(DEFAULT_FORMAT_THREADPOOL_NUM_WORKERS, buffer_size)
     if num_workers > 0:
-        # Output order is non-deterministic across workers and is restored
-        # downstream by `restore_original_order`.
         collated_iter = iter_threaded(
             base_iterator=batch_iter,
             fn=threadpool_computations_format_collate,
             num_workers=num_workers,
             output_buffer_size=buffer_size,
+            reorder=restore_original_order if preserve_order else None,
         )
     else:
         collated_iter = threadpool_computations_format_collate(batch_iter)
