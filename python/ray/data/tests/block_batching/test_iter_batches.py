@@ -722,6 +722,37 @@ def test_iter_batches_preserve_order_flag(
         assert indices == list(range(num_blocks)), indices
 
 
+def test_ordered_batches_bound_prefetch(ray_start_regular_shared, restore_data_context):
+    import torch
+
+    from ray.data.collate_fn import NumpyBatchCollateFn
+
+    second_batch_collated = threading.Event()
+    third_batch_started = threading.Event()
+
+    class SlowFirstBatch(NumpyBatchCollateFn):
+        def __call__(self, batch):
+            index = int(batch["id"][0])
+            if index == 0:
+                assert second_batch_collated.wait(5), "Expected parallel collation"
+                assert not third_batch_started.wait(
+                    1
+                ), "Ordered prefetch exceeded two batches"
+            elif index == 2:
+                third_batch_started.set()
+            result = {"id": torch.tensor(batch["id"])}
+            if index == 1:
+                second_batch_collated.set()
+            return result
+
+    ray.data.DataContext.get_current().execution_options.preserve_order = True
+    dataset = ray.data.range(8, override_num_blocks=1).materialize()
+    batches = dataset.iter_torch_batches(
+        batch_size=1, prefetch_batches=2, collate_fn=SlowFirstBatch(), device="cpu"
+    )
+    assert [batch["id"].item() for batch in batches] == list(range(8))
+
+
 def test_finalize_fn_runs_after_restore_original_order(ray_start_regular_shared):
     """When preserve_order=True, finalize_fn must run after the reorder
     buffer so that the buffer holds CPU batches rather than finalize_fn

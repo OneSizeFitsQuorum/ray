@@ -1,5 +1,14 @@
 import copy
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from ray.actor import ActorHandle
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -27,6 +36,8 @@ class DataConfig:
         dataset_checkpoint_configs: Optional[
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
+        *,
+        consumers_per_split: int = 1,
     ):
         """Construct a DataConfig.
 
@@ -54,6 +65,12 @@ class DataConfig:
                 enables checkpointing the data iterator state and mid-epoch
                 resumption for the specified datasets. Only supported with
                 Ray Train V2.
+            consumers_per_split: Number of consecutive workers in each fixed
+                tensor-parallel group. Must divide the number of workers. For
+                a split dataset, all ranks call ``iter_torch_batches`` in lockstep.
+                Train reads on the first rank and broadcasts dense tensor dictionaries.
+                Defaults to one shard per worker. Dataset iterator checkpointing
+                requires a group size of one.
         """
         if isinstance(datasets_to_split, list) or datasets_to_split == "all":
             self._datasets_to_split = datasets_to_split
@@ -64,6 +81,13 @@ class DataConfig:
                 f"{type(datasets_to_split).__name__} with value {datasets_to_split}."
             )
 
+        if type(consumers_per_split) is not int or consumers_per_split < 1:
+            raise ValueError("consumers_per_split must be a positive integer")
+        if consumers_per_split > 1 and dataset_checkpoint_configs:
+            raise ValueError(
+                "Dataset iterator checkpointing requires consumers_per_split=1"
+            )
+        self._consumers_per_split = consumers_per_split
         self._user_execution_options = execution_options
         self._enable_shard_locality = enable_shard_locality
         self.dataset_checkpoint_configs: Dict[str, "DatasetCheckpointConfig"] = (
@@ -130,36 +154,16 @@ class DataConfig:
         Returns:
             A list of dataset splits for each worker. The size of the list must be
             equal to `world_size`. Each element of the list contains the assigned
-            `DataIterator` instances by name for the worker.
+            `DataIterator` instances by name for the worker. Each tensor-parallel group
+            shares one reader for split datasets.
         """
-        output = [{} for _ in range(world_size)]
-
-        for dataset_name, dataset in datasets.items():
-            if dataset.name is None:
-                dataset.set_name(dataset_name)
-
-        if self._datasets_to_split == "all":
-            datasets_to_split = set(datasets.keys())
-        else:
-            datasets_to_split = set(self._datasets_to_split)
-
-        locality_hints = worker_node_ids if self._enable_shard_locality else None
-        for name, ds in datasets.items():
-            ds = ds.copy(ds)
-            ds.context.execution_options = self._resolve_execution_options(name)
-
-            if name in datasets_to_split:
-                for i, split in enumerate(
-                    ds.streaming_split(
-                        world_size, equal=True, locality_hints=locality_hints
-                    )
-                ):
-                    output[i][name] = split
-            else:
-                for i in range(world_size):
-                    output[i][name] = ds.iterator()
-
-        return output
+        return _configure_dataset_shards(
+            self,
+            datasets,
+            world_size,
+            worker_node_ids,
+            lambda ds, n, **options: ds.streaming_split(n, **options),
+        )
 
     @staticmethod
     def default_ingest_options() -> "ExecutionOptions":
@@ -183,3 +187,54 @@ class DataConfig:
             preserve_order=ctx.execution_options.preserve_order,
             verbose_progress=ctx.execution_options.verbose_progress,
         )
+
+
+def _configure_dataset_shards(
+    config: DataConfig,
+    datasets: Dict[str, "Dataset"],
+    world_size: int,
+    worker_node_ids: Optional[List["NodeIdStr"]],
+    split_dataset: Callable[..., Sequence["DataIterator"]],
+) -> List[Dict[str, "DataIterator"]]:
+    # Configs serialized before TP support lack this instance attribute.
+    k = getattr(config, "_consumers_per_split", 1)
+    if world_size % k:
+        raise ValueError("consumers_per_split must divide the number of workers")
+    output = [{} for _ in range(world_size)]
+
+    for dataset_name, dataset in datasets.items():
+        if dataset.name is None:
+            dataset.set_name(dataset_name)
+
+    if config._datasets_to_split == "all":
+        datasets_to_split = set(datasets.keys())
+    else:
+        datasets_to_split = set(config._datasets_to_split)
+
+    locality_hints = worker_node_ids if config._enable_shard_locality else None
+    if k > 1 and locality_hints is not None:
+        locality_hints = locality_hints[::k]
+    for name, ds in datasets.items():
+        ds = ds.copy(ds)
+        ds.context.execution_options = config._resolve_execution_options(name)
+
+        if name in datasets_to_split:
+            for i, split in enumerate(
+                split_dataset(
+                    ds, world_size // k, equal=True, locality_hints=locality_hints
+                )
+            ):
+                if k > 1:
+                    from ray.train._internal.tensor_parallel_shard import (
+                        _TensorParallelShard,
+                    )
+
+                    split._tensor_parallel_leader = True
+                    split = _TensorParallelShard(split, k)
+                for rank in range(i * k, (i + 1) * k):
+                    output[rank][name] = split
+        else:
+            for i in range(world_size):
+                output[i][name] = ds.iterator()
+
+    return output

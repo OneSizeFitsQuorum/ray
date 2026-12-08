@@ -89,7 +89,7 @@ class DataIterator(abc.ABC):
     For Datasets, each iteration call represents a complete read of all items in the
     Dataset.
 
-    If using Ray Train, each trainer actor should get its own iterator by calling
+    With Ray Train, each shard reader gets its iterator by calling
     :meth:`ray.train.get_dataset_shard("train")
     <ray.train.get_dataset_shard>`.
 
@@ -117,6 +117,7 @@ class DataIterator(abc.ABC):
     # Set by `_enable_checkpointing`. Declared at the class level so that
     # every subclass has it.
     _checkpointer: Optional["DataIteratorCheckpointer"] = None
+    _tensor_parallel_leader = False
 
     @abc.abstractmethod
     def _to_ref_bundle_iterator(
@@ -276,6 +277,7 @@ class DataIterator(abc.ABC):
 
         return BatchIterator(
             ref_bundles_iter,
+            prefetch_ready_batches=self._tensor_parallel_leader,
             prefetch_bytes_callback=prefetch_bytes_callback,
             **kwargs,
         )
@@ -346,7 +348,8 @@ class DataIterator(abc.ABC):
                 shuffle_buffer_min_size=local_shuffle_buffer_size,
                 shuffle_seed=local_shuffle_seed,
                 prefetch_batches=prefetch_batches,
-                preserve_order=self.get_context().execution_options.preserve_order,
+                preserve_order=self._tensor_parallel_leader
+                or self.get_context().execution_options.preserve_order,
             )
 
             if stats:
