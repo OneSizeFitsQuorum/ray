@@ -16,9 +16,10 @@ first iteration; deliveries arrive through the ``PushSplitReceiverMixin``
 methods that ``RayTrainWorker`` mixes in.
 """
 
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
 
-from ray.train._internal.data_config import DataConfig
+from ray.actor import ActorHandle
+from ray.train._internal.data_config import DataConfig, _configure_dataset_shards
 
 if TYPE_CHECKING:
     from ray.data import DataIterator, Dataset, ExecutionOptions, NodeIdStr
@@ -58,16 +59,18 @@ class PushBasedDataConfig(DataConfig):
             consumers_per_split=consumers_per_split,
         )
 
-    def _streaming_split(
+    def configure(
         self,
-        ds: "Dataset",
-        num_splits: int,
-        locality_hints: Optional[List["NodeIdStr"]],
-    ) -> Sequence["DataIterator"]:
+        datasets: Dict[str, "Dataset"],
+        world_size: int,
+        worker_handles: Optional[List[ActorHandle]],
+        worker_node_ids: Optional[List["NodeIdStr"]],
+        **kwargs,
+    ) -> List[Dict[str, "DataIterator"]]:
         from ray.data._internal.iterator.push_split_iterator import (
             streaming_split_push_based,
         )
 
-        return streaming_split_push_based(
-            ds, num_splits, equal=True, locality_hints=locality_hints
+        return _configure_dataset_shards(
+            self, datasets, world_size, worker_node_ids, streaming_split_push_based
         )

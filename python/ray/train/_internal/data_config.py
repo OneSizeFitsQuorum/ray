@@ -1,5 +1,14 @@
 import copy
-from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Sequence, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Union,
+)
 
 from ray.actor import ActorHandle
 from ray.util.annotations import DeveloperAPI, PublicAPI
@@ -16,8 +25,6 @@ class DataConfig:
     For advanced use cases, this class can be subclassed and the `configure()` method
     overridden for custom data preprocessing.
     """
-
-    _consumers_per_split = 1
 
     def __init__(
         self,
@@ -150,55 +157,13 @@ class DataConfig:
             `DataIterator` instances by name for the worker. Each tensor-parallel group
             shares one reader for split datasets.
         """
-        k = self._consumers_per_split
-        if world_size % k:
-            raise ValueError("consumers_per_split must divide the number of workers")
-        output = [{} for _ in range(world_size)]
-
-        for dataset_name, dataset in datasets.items():
-            if dataset.name is None:
-                dataset.set_name(dataset_name)
-
-        if self._datasets_to_split == "all":
-            datasets_to_split = set(datasets.keys())
-        else:
-            datasets_to_split = set(self._datasets_to_split)
-
-        locality_hints = (
-            worker_node_ids[::k]
-            if self._enable_shard_locality and worker_node_ids is not None
-            else None
+        return _configure_dataset_shards(
+            self,
+            datasets,
+            world_size,
+            worker_node_ids,
+            lambda ds, n, **options: ds.streaming_split(n, **options),
         )
-        for name, ds in datasets.items():
-            ds = ds.copy(ds)
-            ds.context.execution_options = self._resolve_execution_options(name)
-
-            if name in datasets_to_split:
-                for i, split in enumerate(
-                    self._streaming_split(ds, world_size // k, locality_hints)
-                ):
-                    if k > 1:
-                        from ray.train._internal.tensor_parallel_shard import (
-                            _TensorParallelShard,
-                        )
-
-                        split._tensor_parallel_leader = True
-                        split = _TensorParallelShard(split, k)
-                    for rank in range(i * k, (i + 1) * k):
-                        output[rank][name] = split
-            else:
-                for i in range(world_size):
-                    output[i][name] = ds.iterator()
-
-        return output
-
-    def _streaming_split(
-        self,
-        ds: "Dataset",
-        num_splits: int,
-        locality_hints: Optional[List["NodeIdStr"]],
-    ) -> Sequence["DataIterator"]:
-        return ds.streaming_split(num_splits, equal=True, locality_hints=locality_hints)
 
     @staticmethod
     def default_ingest_options() -> "ExecutionOptions":
@@ -222,3 +187,54 @@ class DataConfig:
             preserve_order=ctx.execution_options.preserve_order,
             verbose_progress=ctx.execution_options.verbose_progress,
         )
+
+
+def _configure_dataset_shards(
+    config: DataConfig,
+    datasets: Dict[str, "Dataset"],
+    world_size: int,
+    worker_node_ids: Optional[List["NodeIdStr"]],
+    split_dataset: Callable[..., Sequence["DataIterator"]],
+) -> List[Dict[str, "DataIterator"]]:
+    # Configs serialized before TP support lack this instance attribute.
+    k = getattr(config, "_consumers_per_split", 1)
+    if world_size % k:
+        raise ValueError("consumers_per_split must divide the number of workers")
+    output = [{} for _ in range(world_size)]
+
+    for dataset_name, dataset in datasets.items():
+        if dataset.name is None:
+            dataset.set_name(dataset_name)
+
+    if config._datasets_to_split == "all":
+        datasets_to_split = set(datasets.keys())
+    else:
+        datasets_to_split = set(config._datasets_to_split)
+
+    locality_hints = worker_node_ids if config._enable_shard_locality else None
+    if k > 1 and locality_hints is not None:
+        locality_hints = locality_hints[::k]
+    for name, ds in datasets.items():
+        ds = ds.copy(ds)
+        ds.context.execution_options = config._resolve_execution_options(name)
+
+        if name in datasets_to_split:
+            for i, split in enumerate(
+                split_dataset(
+                    ds, world_size // k, equal=True, locality_hints=locality_hints
+                )
+            ):
+                if k > 1:
+                    from ray.train._internal.tensor_parallel_shard import (
+                        _TensorParallelShard,
+                    )
+
+                    split._tensor_parallel_leader = True
+                    split = _TensorParallelShard(split, k)
+                for rank in range(i * k, (i + 1) * k):
+                    output[rank][name] = split
+        else:
+            for i in range(world_size):
+                output[i][name] = ds.iterator()
+
+    return output

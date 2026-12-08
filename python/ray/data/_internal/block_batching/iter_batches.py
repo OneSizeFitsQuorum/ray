@@ -223,6 +223,7 @@ class BatchIterator:
         )
 
     def _format_batches(self, batches: Iterator[Batch]) -> Iterator[Batch]:
+        """Format and, when requested, reorder batches within the prefetch window."""
         return _format_in_threadpool(
             batch_iter=batches,
             stats=self._stats,
@@ -230,8 +231,15 @@ class BatchIterator:
             collate_fn=self._collate_fn,
             buffer_size=self._format_buffer_size,
             ensure_copy=self._ensure_copy,
-            preserve_order=self._preserve_order,
+            reorder=self._restore_original_batch_order
+            if self._preserve_order
+            else None,
         )
+
+    def _restore_original_batch_order(
+        self, batches: Iterator[Batch]
+    ) -> Iterator[Batch]:
+        return restore_original_order(batches)
 
     def _finalize_batches(
         self,
@@ -406,7 +414,7 @@ def _format_in_threadpool(
     collate_fn: Optional[Callable[[DataBatch], Any]],
     buffer_size: int,
     ensure_copy: bool = False,
-    preserve_order: bool = False,
+    reorder: Optional[Callable[[Iterator[Batch]], Iterator[Batch]]] = None,
 ) -> Iterator[Batch]:
     """Executes the batching, formatting, and collation logic in a threadpool.
 
@@ -423,7 +431,7 @@ def _format_in_threadpool(
         buffer_size: Maximum number of batches in flight, including reordering.
         ensure_copy: Whether batches are always copied from the underlying base
             blocks (not zero-copy views).
-        preserve_order: Whether to yield batches in their original order.
+        reorder: Optional transform to apply before releasing formatting capacity.
 
     Returns:
         An iterator over batches with formatting and collation applied.
@@ -452,10 +460,12 @@ def _format_in_threadpool(
             fn=threadpool_computations_format_collate,
             num_workers=num_workers,
             output_buffer_size=buffer_size,
-            reorder=restore_original_order if preserve_order else None,
+            reorder=reorder,
         )
     else:
         collated_iter = threadpool_computations_format_collate(batch_iter)
+        if reorder is not None:
+            collated_iter = reorder(collated_iter)
 
     return collated_iter
 

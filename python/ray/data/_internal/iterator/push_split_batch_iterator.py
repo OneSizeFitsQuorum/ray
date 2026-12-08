@@ -19,6 +19,7 @@ class _MaterializedBatchIterator(BatchIterator):
 
     def _pipeline(self, ref_bundles: Iterator[Any]):
         batch_iter = self._blocks_to_batches(ref_bundles)
+        # Formatting also applies preserve_order within the prefetch window.
         batch_iter = self._format_batches(batch_iter)
         batch_iter = self._finalize_batches(batch_iter)
         yield from batch_iter
