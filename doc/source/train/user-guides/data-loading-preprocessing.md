@@ -397,11 +397,17 @@ and 2 each read one equal shard. On every rank, call
 Train broadcasts each dictionary of dense tensors within the group, including
 a short final batch. Use a device supported by the PyTorch backend on every
 rank. Only the leader's prefetch setting affects the reader.
+Each shard reuses its PyTorch process group across epochs. Each step broadcasts
+one metadata header and then each tensor. If the leader fails to read or collate
+a batch, it raises the original exception and the other ranks receive a
+`RuntimeError` with the leader's error message.
 Budget for serialized Arrow blocks (including schema metadata), formatted
 batches on the leaders, and tensors on every rank.
 
-Keep group membership fixed and iterate in lockstep. Ray Data drops any rows
-left over after dividing the dataset equally among groups. Train applies its
+Keep group membership fixed and iterate in lockstep. By default, Ray Data drops
+any rows left over after dividing the dataset equally among groups. If you use
+`PushBasedDataConfig(equal=False)`, coordinate the step count across groups
+before running data-parallel collectives. Train applies its
 failure policy to the whole worker group. Group size one uses ordinary Train
 iterators and supports dataset checkpointing.
 

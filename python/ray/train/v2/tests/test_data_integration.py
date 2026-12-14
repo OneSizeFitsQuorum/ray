@@ -168,6 +168,52 @@ def test_tensor_parallel_ingest(ray_start_4_cpus, tmp_path, push):
     ).fit()
 
 
+@pytest.mark.parametrize("push", [False, True])
+def test_tensor_parallel_reader_failure(ray_start_4_cpus, tmp_path, push):
+    import torch.distributed as dist
+
+    from ray.data.collate_fn import NumpyBatchCollateFn
+    from ray.train._internal.push_based_data_config import PushBasedDataConfig
+    from ray.train.torch import TorchConfig, TorchTrainer
+
+    class FailSecondBatch(NumpyBatchCollateFn):
+        def __call__(self, batch):
+            import torch
+
+            if batch["id"][0] == 2:
+                raise ValueError("failed collation")
+            return {"id": torch.tensor(batch["id"])}
+
+    def train_loop():
+        shard = ray.train.get_dataset_shard("train")
+        batches = iter(
+            shard.iter_torch_batches(
+                batch_size=2, prefetch_batches=0, collate_fn=FailSecondBatch()
+            )
+        )
+        assert next(batches)["id"].tolist() == [0, 1]
+        error = ValueError if dist.get_rank() == 0 else RuntimeError
+        with pytest.raises(error, match="failed collation"):
+            next(batches)
+
+        # Both ranks can still agree on the next collective after the error.
+        val = ray.train.get_dataset_shard("val")
+        assert [b["id"].item() for b in val.iter_torch_batches(batch_size=1)] == [0]
+
+    config = PushBasedDataConfig if push else ray.train.DataConfig
+    TorchTrainer(
+        train_loop,
+        datasets={
+            "train": ray.data.range(4, override_num_blocks=1),
+            "val": ray.data.range(1),
+        },
+        dataset_config=config(consumers_per_split=2),
+        scaling_config=ray.train.ScalingConfig(num_workers=2),
+        run_config=ray.train.RunConfig(storage_path=str(tmp_path)),
+        torch_config=TorchConfig(backend="gloo", timeout_s=30),
+    ).fit()
+
+
 def test_data_config_validation():
     with pytest.raises(TypeError, match="`datasets_to_split` should be.*"):
         ray.train.DataConfig(datasets_to_split="hello")
