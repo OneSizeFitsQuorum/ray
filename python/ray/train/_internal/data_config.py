@@ -195,6 +195,8 @@ def _configure_dataset_shards(
     world_size: int,
     worker_node_ids: Optional[List["NodeIdStr"]],
     split_dataset: Callable[..., Sequence["DataIterator"]],
+    *,
+    equal: bool = True,
 ) -> List[Dict[str, "DataIterator"]]:
     # Configs serialized before TP support lack this instance attribute.
     k = getattr(config, "_consumers_per_split", 1)
@@ -221,7 +223,7 @@ def _configure_dataset_shards(
         if name in datasets_to_split:
             for i, split in enumerate(
                 split_dataset(
-                    ds, world_size // k, equal=True, locality_hints=locality_hints
+                    ds, world_size // k, equal=equal, locality_hints=locality_hints
                 )
             ):
                 if k > 1:

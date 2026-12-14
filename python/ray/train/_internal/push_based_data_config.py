@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 class PushBasedDataConfig(DataConfig):
     """Shard Train datasets via the push-based streaming split."""
 
+    _equal: bool = True
+
     def __init__(
         self,
         datasets_to_split: Union[Literal["all"], List[str]] = "all",
@@ -39,6 +41,7 @@ class PushBasedDataConfig(DataConfig):
         dataset_checkpoint_configs: Optional[
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
+        equal: bool = True,
         *,
         consumers_per_split: int = 1,
     ):
@@ -49,6 +52,13 @@ class PushBasedDataConfig(DataConfig):
             execution_options: Same as :class:`~ray.train.DataConfig`.
             enable_shard_locality: Same as :class:`~ray.train.DataConfig`.
             dataset_checkpoint_configs: Same as :class:`~ray.train.DataConfig`.
+            equal: Whether every train worker gets the same number of rows.
+                An equal split slices a few blocks at the end of each epoch in
+                tasks Ray Data lineage reconstruction doesn't track, so losing
+                one of those fails the dataset. With
+                ``equal=False``, workers can get different numbers of batches,
+                so a training loop that runs collectives every step must stop
+                every worker at the same batch count.
             consumers_per_split: Same as :class:`~ray.train.DataConfig`.
         """
         super().__init__(
@@ -58,6 +68,7 @@ class PushBasedDataConfig(DataConfig):
             dataset_checkpoint_configs=dataset_checkpoint_configs,
             consumers_per_split=consumers_per_split,
         )
+        self._equal = equal
 
     def configure(
         self,
@@ -72,5 +83,10 @@ class PushBasedDataConfig(DataConfig):
         )
 
         return _configure_dataset_shards(
-            self, datasets, world_size, worker_node_ids, streaming_split_push_based
+            self,
+            datasets,
+            world_size,
+            worker_node_ids,
+            streaming_split_push_based,
+            equal=self._equal,
         )
