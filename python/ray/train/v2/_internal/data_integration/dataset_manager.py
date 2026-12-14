@@ -258,11 +258,17 @@ class DatasetManager:
                 from ray.data._internal.iterator.stream_split_iterator import (
                     StreamSplitDataIterator,
                 )
+                from ray.train._internal.tensor_parallel_shard import (
+                    _TensorParallelShard,
+                )
 
-                if isinstance(
-                    iterator, (StreamSplitDataIterator, PushBasedDataIterator)
-                ):
-                    self._coordinator_actors.append(iterator._coord_actor)
+                reader = (
+                    iterator.reader
+                    if isinstance(iterator, _TensorParallelShard)
+                    else iterator
+                )
+                if isinstance(reader, (StreamSplitDataIterator, PushBasedDataIterator)):
+                    self._coordinator_actors.append(reader._coord_actor)
 
                 # Cache the dataset iterators for future use.
                 self._dataset_iterators[dataset_name] = iterators

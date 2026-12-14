@@ -1196,6 +1196,8 @@ def get_dataset_shard(
     Returns:
         The ``DataIterator`` shard to use for this worker.
         If no dataset is passed into Trainer, then return None.
+        With ``consumers_per_split > 1``, iterate split datasets with
+        ``iter_torch_batches()`` on every rank in the group.
     """
     session = get_session()
     if not hasattr(session, "get_dataset_shard"):

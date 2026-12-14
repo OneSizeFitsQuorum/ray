@@ -19,7 +19,7 @@ methods that ``RayTrainWorker`` mixes in.
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
 
 from ray.actor import ActorHandle
-from ray.train._internal.data_config import DataConfig
+from ray.train._internal.data_config import DataConfig, _configure_dataset_shards
 
 if TYPE_CHECKING:
     from ray.data import DataIterator, Dataset, ExecutionOptions, NodeIdStr
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 class PushBasedDataConfig(DataConfig):
     """Shard Train datasets via the push-based streaming split."""
+
+    _equal: bool = True
 
     def __init__(
         self,
@@ -40,6 +42,8 @@ class PushBasedDataConfig(DataConfig):
             Dict[str, "DatasetCheckpointConfig"]
         ] = None,
         equal: bool = True,
+        *,
+        consumers_per_split: int = 1,
     ):
         """Construct a PushBasedDataConfig.
 
@@ -55,12 +59,14 @@ class PushBasedDataConfig(DataConfig):
                 ``equal=False``, workers can get different numbers of batches,
                 so a training loop that runs collectives every step must stop
                 every worker at the same batch count.
+            consumers_per_split: Same as :class:`~ray.train.DataConfig`.
         """
         super().__init__(
             datasets_to_split=datasets_to_split,
             execution_options=execution_options,
             enable_shard_locality=enable_shard_locality,
             dataset_checkpoint_configs=dataset_checkpoint_configs,
+            consumers_per_split=consumers_per_split,
         )
         self._equal = equal
 
@@ -76,36 +82,11 @@ class PushBasedDataConfig(DataConfig):
             streaming_split_push_based,
         )
 
-        # Mirrors DataConfig.configure, swapping Dataset.streaming_split for
-        # the push-based split.
-        output = [{} for _ in range(world_size)]
-
-        for dataset_name, dataset in datasets.items():
-            if dataset.name is None:
-                dataset.set_name(dataset_name)
-
-        if self._datasets_to_split == "all":
-            datasets_to_split = set(datasets.keys())
-        else:
-            datasets_to_split = set(self._datasets_to_split)
-
-        locality_hints = worker_node_ids if self._enable_shard_locality else None
-        for name, ds in datasets.items():
-            ds = ds.copy(ds)
-            ds.context.execution_options = self._resolve_execution_options(name)
-
-            if name in datasets_to_split:
-                for i, split in enumerate(
-                    streaming_split_push_based(
-                        ds,
-                        world_size,
-                        equal=self._equal,
-                        locality_hints=locality_hints,
-                    )
-                ):
-                    output[i][name] = split
-            else:
-                for i in range(world_size):
-                    output[i][name] = ds.iterator()
-
-        return output
+        return _configure_dataset_shards(
+            self,
+            datasets,
+            world_size,
+            worker_node_ids,
+            streaming_split_push_based,
+            equal=self._equal,
+        )

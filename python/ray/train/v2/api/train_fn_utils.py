@@ -353,6 +353,8 @@ def get_dataset_shard(
     Returns:
         The ``DataIterator`` shard to use for this worker.
         If no dataset is passed into Trainer, then return None.
+        With ``consumers_per_split > 1``, iterate split datasets with
+        ``iter_torch_batches()`` on every rank in the group.
     """
     train_fn_utils = get_train_fn_utils()
     return train_fn_utils.get_dataset_shard(
